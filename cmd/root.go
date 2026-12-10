@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -484,6 +485,18 @@ func runScanner(_ *cobra.Command, _ []string) error {
 		)
 	}
 
+	// ----------------------------------------------------------------
+	// Pass 5: Re-fetch the OpenSSF Scorecard for the latest release of every
+	// component and store it on the release. Scorecards are otherwise only
+	// looked up when a release is first created, so releases created before a
+	// repo was scorable (or while the API was down) would never get one, and
+	// existing scorecards would never be refreshed. Runs after the release
+	// scan passes so chart-image releases have already had their git repo
+	// corrected from the image labels.
+	// ----------------------------------------------------------------
+	log.Printf("🔍 [Pass 5] Refreshing OpenSSF scorecards for latest releases...")
+	refreshLatestReleaseScorecards(ctx, dbConn)
+
 	return nil
 }
 
@@ -889,11 +902,7 @@ func processWorkflowScanTarget(
 		release.ContentSha = dockerSHA
 	}
 
-	scorecardResult, aggregateScore, err := fetchOpenSSFScorecard(release.GitURL, release.GitCommit)
-	if err == nil {
-		release.ScorecardResult = scorecardResult
-		release.OpenSSFScorecardScore = aggregateScore
-	}
+	attachScorecard(release)
 
 	sbomObj := model.NewSBOM()
 	sbomObj.Content = json.RawMessage(sbomBytes)
@@ -1425,11 +1434,7 @@ func processGitHubSourceRelease(ctx context.Context, dbConn database.DBConnectio
 		release := buildRelease(mapping, "application", isPublic)
 		populateContentSha(release)
 
-		scorecardResult, aggregateScore, err := fetchOpenSSFScorecard(release.GitURL, release.GitCommit)
-		if err == nil {
-			release.ScorecardResult = scorecardResult
-			release.OpenSSFScorecardScore = aggregateScore
-		}
+		attachScorecard(release)
 
 		sbomObj := model.NewSBOM()
 		sbomObj.Content = json.RawMessage(sbomBytes)
@@ -2131,14 +2136,7 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 	// registry namespace, not the chart repo that happens to reference it
 	// -- falling back to sourceOwner only if the image ref genuinely has no
 	// separable namespace of its own.
-	imgOrg := dockerImageOrg(imageRef)
-	if imgOrg == "" || strings.EqualFold(imgOrg, sourceOwner) {
-		// Registry namespaces are always lowercase, but the source owner keeps
-		// GitHub's original casing (e.g. "DeployHubProject"). When they match
-		// ignoring case, use the owner's casing so the release name/org lines up
-		// with the gitops endpoint, which is qualified with sourceOwner.
-		imgOrg = sourceOwner
-	}
+	imgOrg := resolveImageOrg(dockerImageOrg(imageRef), sourceOwner)
 	compName := fmt.Sprintf("%s/%s", imgOrg, dockerImageBasename(imageRef))
 	dockerTag := ref.Identifier()
 
@@ -2153,7 +2151,10 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 	if exists, err := releaseAlreadySynced(ctx, dbConn, state, compName, dockerTag); err != nil {
 		log.Printf("      ⚠️  failed to check existing release for %s %s: %v", compName, dockerTag, err)
 	} else if exists {
-		log.Printf("      ⏭️  Chart image release %s already exists, skipping", imageRef)
+		log.Printf("      ⏭️  Chart image release %s already exists, skipping SBOM generation", imageRef)
+		// The SBOM is not rebuilt, but the git repo (from the image's own labels)
+		// and the OpenSSF scorecard are re-fetched and written to the release.
+		refreshChartImageRelease(ctx, dbConn, imageRef, compName, dockerTag)
 		syncGitopsEndpoint(ctx, dbConn, sourceOwner, compName, dockerTag, repoMapping.GitopsEndpoint)
 		return nil
 	}
@@ -2178,20 +2179,45 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 		dockerSHA = resolveDockerImageDigest(imageRef)
 	}
 
+	// The git repo/commit for an image release must come from the image itself
+	// (its OCI labels), NOT from the parent chart that merely references it: a
+	// chart in one repo routinely deploys images built from several other
+	// repos. Only when the image carries no usable repo label do we fall back
+	// to the chart's repo, which is the best we can say about its origin.
+	gitOrg, gitRepo, gitURL, gitCommit := sourceOwner, sourceRepoName, sourceGitURL, sourceCommit
+	if details, labelErr := extractImageLabels(imageRef); labelErr != nil {
+		log.Printf("      ⚠️  could not read OCI labels for %s, using chart repo %s for git url: %v", imageRef, sourceGitURL, labelErr)
+	} else if labelURL, labelOrg, labelRepo := gitRepoFromImageLabels(details); labelURL != "" {
+		gitOrg, gitRepo, gitURL = labelOrg, labelRepo, labelURL
+		// The revision label describes the image's own repo, so it replaces the
+		// chart's commit. If it is absent, the chart's commit would be wrong for
+		// this repo; leave it empty and rely on the image digest as ContentSha,
+		// except when no digest is available (the backend rejects a release with
+		// no ContentSha), where the chart's commit is kept as a last resort.
+		gitCommit = strings.TrimSpace(details.Revision)
+		if gitCommit == "" && dockerSHA == "" {
+			gitCommit = sourceCommit
+		}
+		log.Printf("      🔗 Using git repo from image labels for %s: %s", imageRef, labelURL)
+	} else {
+		log.Printf("      ℹ️  no usable git repo label on %s, using chart repo %s", imageRef, sourceGitURL)
+	}
+
 	mapping := util.GetDerivedEnvMapping(make(map[string]string))
 	mapping["CompName"] = compName
 	mapping["DockerRepo"] = ref.Context().Name()
 	mapping["DockerTag"] = dockerTag
 	mapping["DockerSha"] = dockerSHA
 	mapping["ProjectType"] = "container"
-	mapping["GitOrg"] = sourceOwner
-	mapping["GitRepoProject"] = sourceRepoName
-	mapping["GitRepo"] = sourceRepoName
-	mapping["GitUrl"] = sourceGitURL
-	mapping["GitCommit"] = sourceCommit
+	mapping["GitOrg"] = gitOrg
+	mapping["GitRepoProject"] = gitRepo
+	mapping["GitRepo"] = gitRepo
+	mapping["GitUrl"] = gitURL
+	mapping["GitCommit"] = gitCommit
 
 	release := buildRelease(mapping, "container", isPublic)
 	populateContentSha(release)
+	attachScorecard(release)
 
 	sbomObj := model.NewSBOM()
 	sbomObj.Content = json.RawMessage(sbomBytes)
@@ -2568,6 +2594,105 @@ func dockerImageOrg(imageRef string) string {
 		return repo[:idx]
 	}
 	return ""
+}
+
+// labelGitHosts are the git hosts whose "owner/repo" URL shape we trust when
+// reading an image's source labels. Anything else (a product site in
+// org.opencontainers.image.url, for instance) is ignored rather than guessed at.
+var labelGitHosts = map[string]bool{
+	"github.com": true,
+	"gitlab.com": true,
+}
+
+// gitRepoFromImageLabels derives the canonical repo URL, owner and repo name
+// from an image's OCI labels. org.opencontainers.image.source is preferred
+// (it is defined to be the source repository); org.opencontainers.image.url is
+// the fallback because many CI setups only set that one. Candidates that are not
+// a recognised git host's "owner/repo" URL are skipped, so a label pointing at a
+// marketing site yields no result and the caller can fall back. The owner keeps
+// whatever casing the label uses (typically GitHub's canonical, mixed case).
+// Returns empty strings when no label has a usable repo URL.
+func gitRepoFromImageLabels(d *GitDetails) (gitURL, owner, repo string) {
+	if d == nil {
+		return "", "", ""
+	}
+	for _, candidate := range []string{d.Source, d.URL} {
+		if u, o, r := normalizeGitRepoURL(candidate); u != "" {
+			return u, o, r
+		}
+	}
+	return "", "", ""
+}
+
+// normalizeGitRepoURL turns the many spellings of a repo URL found in image
+// labels ("git+https://...", "git@github.com:o/r.git", ".../o/r/tree/main",
+// trailing slashes, ".git") into "https://host/owner/repo". It returns empty
+// strings if the value is not an owner/repo URL on a host in labelGitHosts.
+func normalizeGitRepoURL(raw string) (gitURL, owner, repo string) {
+	raw = strings.TrimSpace(raw)
+	raw = strings.TrimPrefix(raw, "git+")
+	if raw == "" {
+		return "", "", ""
+	}
+
+	// scp-style: git@github.com:owner/repo.git
+	if !strings.Contains(raw, "://") {
+		if at := strings.Index(raw, "@"); at != -1 {
+			raw = raw[at+1:]
+		}
+		raw = "https://" + strings.Replace(raw, ":", "/", 1)
+	}
+
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return "", "", ""
+	}
+	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	if !labelGitHosts[host] {
+		return "", "", ""
+	}
+
+	segments := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(segments) < 2 || segments[0] == "" || segments[1] == "" {
+		return "", "", ""
+	}
+	owner = segments[0]
+	repo = strings.TrimSuffix(segments[1], ".git")
+	if repo == "" {
+		return "", "", ""
+	}
+	return fmt.Sprintf("https://%s/%s/%s", host, owner, repo), owner, repo
+}
+
+// resolveImageOrg picks the org to use in a release name for an image whose own
+// registry namespace is imgOrg, referenced from a repo owned by sourceOwner.
+//
+// OCI repository names must be lowercase, so an image published from the GitHub
+// org "DeployHubProject" always shows up in its image ref as "deployhubproject".
+// The GitHub owner keeps its original mixed casing. When the two match ignoring
+// case (compared with strings.ToLower), the GitHub owner's mixed-case spelling is
+// returned so the release name, org and gitops endpoint all line up and no
+// duplicate lowercase org is created. The match is also applied to the first
+// segment of a nested namespace ("deployhubproject/team" -> "DeployHubProject/team").
+// An image org that genuinely differs from the source owner (e.g. a chart in
+// DeployHubProject that references quay.io/ortelius/...) is returned unchanged,
+// and an empty imgOrg falls back to sourceOwner.
+func resolveImageOrg(imgOrg, sourceOwner string) string {
+	if imgOrg == "" {
+		return sourceOwner
+	}
+	if sourceOwner == "" {
+		return imgOrg
+	}
+
+	lowerOwner := strings.ToLower(sourceOwner)
+	if strings.ToLower(imgOrg) == lowerOwner {
+		return sourceOwner
+	}
+	if first, rest, found := strings.Cut(imgOrg, "/"); found && strings.ToLower(first) == lowerOwner {
+		return sourceOwner + "/" + rest
+	}
+	return imgOrg
 }
 
 // -------------------- EXISTING HELPERS --------------------
@@ -3205,19 +3330,32 @@ func buildRelease(mapping map[string]string, projectType string, isPublic bool) 
 	return release
 }
 
+// fetchOpenSSFScorecard requests one scorecard from the OpenSSF Scorecard REST
+// API. A non-empty commitSha is sent as the commit query parameter, asking for
+// the result at that exact commit; empty asks for the repo's latest result.
+// A non-200 answer is returned as a *scorecardStatusError. Use lookupScorecard
+// for the commit-then-latest fallback and per-run caching.
 func fetchOpenSSFScorecard(gitURL, commitSha string) (*model.ScorecardAPIResponse, float64, error) {
 	platform, org, repo, err := parseGitURL(gitURL)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("cannot parse git url %q: %w", gitURL, err)
 	}
-	apiURL := fmt.Sprintf("https://api.securityscorecards.dev/projects/%s/%s/%s", platform, org, repo)
-	resp, err := http.Get(apiURL)
-	if err != nil || resp.StatusCode != 200 {
-		return nil, 0, fmt.Errorf("not found")
+	apiURL := fmt.Sprintf("%s/%s/%s/%s", scorecardAPIBase, platform, org, repo)
+	if commitSha != "" {
+		apiURL += "?commit=" + neturl.QueryEscape(commitSha)
+	}
+	resp, err := scorecardHTTPClient.Get(apiURL)
+	if err != nil {
+		return nil, 0, fmt.Errorf("scorecard request %s failed: %w", apiURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, &scorecardStatusError{URL: apiURL, Status: resp.StatusCode}
 	}
 	var res model.ScorecardAPIResponse
-	json.NewDecoder(resp.Body).Decode(&res)
-	res.Repo.Commit = commitSha
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return nil, 0, fmt.Errorf("scorecard API %s returned unreadable JSON: %w", apiURL, err)
+	}
 	return &res, res.Score, nil
 }
 
