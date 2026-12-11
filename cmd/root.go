@@ -3252,14 +3252,14 @@ func applyReleaseMetadataFields(release *model.ProjectRelease, mapping map[strin
 	setReleaseField(release, []string{"BuildDate", "BuildTimestamp"}, mapping["BuildDate"])
 	setReleaseField(release, []string{"GitCommitDate", "GitCommitTimestamp", "CommitTimestamp"}, mapping["GitCommitDate"])
 	setReleaseField(release, []string{"GitCommitAuthors", "CommitAuthors"}, mapping["GitCommitAuthors"])
-	setReleaseField(release, []string{"GitCommittersCount", "CommittersCount"}, mapping["GitCommittersCount"])
-	setReleaseField(release, []string{"GitTotalCommittersCount", "TotalCommittersCount"}, mapping["GitTotalCommittersCount"])
+	setReleaseField(release, []string{"GitCommittersCnt", "GitCommittersCount", "CommittersCount"}, mapping["GitCommittersCount"])
+	setReleaseField(release, []string{"GitTotalCommittersCnt", "GitTotalCommittersCount", "TotalCommittersCount"}, mapping["GitTotalCommittersCount"])
 	setReleaseField(release, []string{"GitContribPercentage", "ContribPercentage"}, mapping["GitContribPercentage"])
 	setReleaseField(release, []string{"GitLinesAdded", "LinesAdded"}, mapping["GitLinesAdded"])
 	setReleaseField(release, []string{"GitLinesDeleted", "LinesDeleted"}, mapping["GitLinesDeleted"])
 	setReleaseField(release, []string{"GitLinesTotal", "LinesTotal"}, mapping["GitLinesTotal"])
-	setReleaseField(release, []string{"GitPreviousCommit", "GitPrevComponentCommit", "PrevComponentCommit"}, mapping["GitPreviousCommit"])
-	setReleaseField(release, []string{"GitCommitVerified", "CommitVerified"}, mapping["GitCommitVerified"])
+	setReleaseField(release, []string{"GitPrevCompCommit", "GitPreviousCommit", "GitPrevComponentCommit", "PrevComponentCommit"}, mapping["GitPreviousCommit"])
+	setReleaseField(release, []string{"GitVerifyCommit", "GitCommitVerified", "CommitVerified"}, mapping["GitCommitVerified"])
 	setReleaseField(release, []string{"GitSignedOffBy", "SignedOffBy"}, mapping["GitSignedOffBy"])
 }
 
