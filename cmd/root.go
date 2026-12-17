@@ -1373,6 +1373,18 @@ func processGitHubSourceRelease(ctx context.Context, dbConn database.DBConnectio
 				return err
 			}
 
+			// Too many files to scan safely (isCCppRepo reads every file and
+			// cdxgen/Syft hold the tree in memory -- torvalds/linux OOM-kills
+			// the 1Gi job and starves every later repo). Skip the release
+			// entirely rather than posting an empty SBOM, which the UI would
+			// show as "no known vulnerabilities" for a repo never scanned.
+			if tooBig, fileCount, gateErr := exceedsSBOMFileGate(tempDir); gateErr != nil {
+				log.Printf("      ⚠️  could not count files for %s/%s %s, scanning anyway: %v", owner, repoName, tagName, gateErr)
+			} else if tooBig {
+				log.Printf("      ⏭️  skipping SBOM for %s/%s %s: %d tracked files exceeds limit of %d (set RELSCANNER_MAX_SBOM_FILES to change)", owner, repoName, tagName, fileCount, maxSBOMFiles())
+				return nil
+			}
+
 			if isCCppRepo(tempDir) {
 				generated, err := generateCdxgenSBOM(tempDir)
 				if err != nil {
