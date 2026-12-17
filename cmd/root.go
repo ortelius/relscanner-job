@@ -587,11 +587,7 @@ func processTrackedGitHubRepo(ctx context.Context, dbConn database.DBConnection,
 		return nil
 	}
 
-	if err := processSingleRepo(ctx, dbConn, client, token, owner, repoName, isPublic, state.ProcessedRepos, state.TouchedRepos, repoMapping); err != nil {
-		log.Printf("      ⚠️  workflow scan skipped for %s/%s: %v", owner, repoName, err)
-	}
-
-	return processGitHubSourceReleases(ctx, dbConn, client, token, owner, repoName, isPublic, state, repoMapping)
+	return processRepoReleaseDiscovery(ctx, dbConn, client, token, owner, repoName, repo, isPublic, state, repoMapping)
 }
 
 // processUserInstallation walks every repo a GitHub App installation can
@@ -632,10 +628,7 @@ func processUserInstallation(ctx context.Context, dbConn database.DBConnection, 
 				}
 				repoMapping := lookupRepoMapping(user.GitHubRepoMappings, owner, repoName)
 
-				if err := processSingleRepo(ctx, dbConn, client, token, owner, repoName, !repo.GetPrivate(), state.ProcessedRepos, state.TouchedRepos, repoMapping); err != nil {
-					log.Printf("      ⚠️  workflow scan skipped for %s/%s: %v", owner, repoName, err)
-				}
-				if err := processGitHubSourceReleases(ctx, dbConn, client, token, owner, repoName, !repo.GetPrivate(), state, repoMapping); err != nil {
+				if err := processRepoReleaseDiscovery(ctx, dbConn, client, token, owner, repoName, repo, !repo.GetPrivate(), state, repoMapping); err != nil {
 					log.Printf("      ⚠️  source-release scan skipped for %s/%s: %v", owner, repoName, err)
 				}
 			}
@@ -1373,41 +1366,11 @@ func processGitHubSourceRelease(ctx context.Context, dbConn database.DBConnectio
 				return err
 			}
 
-			// Too many files to scan safely (isCCppRepo reads every file and
-			// cdxgen/Syft hold the tree in memory -- torvalds/linux OOM-kills
-			// the 1Gi job and starves every later repo). Skip the release
-			// entirely rather than posting an empty SBOM, which the UI would
-			// show as "no known vulnerabilities" for a repo never scanned.
-			if tooBig, fileCount, gateErr := exceedsSBOMFileGate(tempDir); gateErr != nil {
-				log.Printf("      ⚠️  could not count files for %s/%s %s, scanning anyway: %v", owner, repoName, tagName, gateErr)
-			} else if tooBig {
-				log.Printf("      ⏭️  skipping SBOM for %s/%s %s: %d tracked files exceeds limit of %d (set RELSCANNER_MAX_SBOM_FILES to change)", owner, repoName, tagName, fileCount, maxSBOMFiles())
+			generated, skip := generateSourceCheckoutSBOM(ctx, tempDir, owner, repoName, tagName, version)
+			if skip {
 				return nil
 			}
-
-			if isCCppRepo(tempDir) {
-				generated, err := generateCdxgenSBOM(tempDir)
-				if err != nil {
-					log.Printf("      ⚠️  cdxgen C/C++ SBOM generation failed for %s/%s %s: %v", owner, repoName, tagName, err)
-				} else if cleaned, cleanErr := cleanupCycloneDXMainComponent(generated, owner, repoName, version); cleanErr != nil {
-					log.Printf("      ⚠️  cdxgen SBOM generated but metadata.component cleanup failed: %v", cleanErr)
-					sbomBytes = generated
-				} else {
-					sbomBytes = cleaned
-					log.Printf("      ✅ Generated C/C++ SBOM with cdxgen for %s/%s %s", owner, repoName, tagName)
-				}
-			} else {
-				generated, _, err := generateSBOMFromInput(ctx, tempDir)
-				if err != nil {
-					log.Printf("      ⚠️  Syft source SBOM generation failed for %s/%s %s: %v", owner, repoName, tagName, err)
-				} else if cleaned, cleanErr := cleanupCycloneDXMainComponent(generated, owner, repoName, version); cleanErr != nil {
-					log.Printf("      ⚠️  Syft SBOM generated but metadata.component cleanup failed: %v", cleanErr)
-					sbomBytes = generated
-				} else {
-					sbomBytes = cleaned
-					log.Printf("      ✅ Generated source SBOM with Syft for %s/%s %s", owner, repoName, tagName)
-				}
-			}
+			sbomBytes = generated
 		}
 
 		if err := ensureCheckout(); err != nil {
@@ -1487,6 +1450,50 @@ func processGitHubSourceRelease(ctx context.Context, dbConn database.DBConnectio
 	}
 
 	return nil
+}
+
+// generateSourceCheckoutSBOM generates the source SBOM for a repository
+// checked out at tempDir (cdxgen for C/C++ trees, Syft otherwise). skip is
+// true when the tree exceeds the SBOM file gate and the release must not be
+// posted. An empty SBOM with skip=false means generation failed.
+func generateSourceCheckoutSBOM(ctx context.Context, tempDir, owner, repoName, tagName, version string) (sbomBytes []byte, skip bool) {
+	// Too many files to scan safely (isCCppRepo reads every file and
+	// cdxgen/Syft hold the tree in memory -- torvalds/linux OOM-kills
+	// the 1Gi job and starves every later repo). Skip the release
+	// entirely rather than posting an empty SBOM, which the UI would
+	// show as "no known vulnerabilities" for a repo never scanned.
+	if tooBig, fileCount, gateErr := exceedsSBOMFileGate(tempDir); gateErr != nil {
+		log.Printf("      ⚠️  could not count files for %s/%s %s, scanning anyway: %v", owner, repoName, tagName, gateErr)
+	} else if tooBig {
+		log.Printf("      ⏭️  skipping SBOM for %s/%s %s: %d tracked files exceeds limit of %d (set RELSCANNER_MAX_SBOM_FILES to change)", owner, repoName, tagName, fileCount, maxSBOMFiles())
+		return nil, true
+	}
+
+	if isCCppRepo(tempDir) {
+		generated, err := generateCdxgenSBOM(tempDir)
+		if err != nil {
+			log.Printf("      ⚠️  cdxgen C/C++ SBOM generation failed for %s/%s %s: %v", owner, repoName, tagName, err)
+		} else if cleaned, cleanErr := cleanupCycloneDXMainComponent(generated, owner, repoName, version); cleanErr != nil {
+			log.Printf("      ⚠️  cdxgen SBOM generated but metadata.component cleanup failed: %v", cleanErr)
+			sbomBytes = generated
+		} else {
+			sbomBytes = cleaned
+			log.Printf("      ✅ Generated C/C++ SBOM with cdxgen for %s/%s %s", owner, repoName, tagName)
+		}
+	} else {
+		generated, _, err := generateSBOMFromInput(ctx, tempDir)
+		if err != nil {
+			log.Printf("      ⚠️  Syft source SBOM generation failed for %s/%s %s: %v", owner, repoName, tagName, err)
+		} else if cleaned, cleanErr := cleanupCycloneDXMainComponent(generated, owner, repoName, version); cleanErr != nil {
+			log.Printf("      ⚠️  Syft SBOM generated but metadata.component cleanup failed: %v", cleanErr)
+			sbomBytes = generated
+		} else {
+			sbomBytes = cleaned
+			log.Printf("      ✅ Generated source SBOM with Syft for %s/%s %s", owner, repoName, tagName)
+		}
+	}
+
+	return sbomBytes, false
 }
 
 func isSBOMReleaseAsset(name string) bool {
@@ -2380,18 +2387,24 @@ func resolveGitHubReleaseCommit(ctx context.Context, client *github.Client, owne
 		return "", fmt.Errorf("tag ref %s has no object SHA", tagName)
 	}
 
-	if ref.Object.GetType() == "tag" {
-		tag, _, err := client.Git.GetTag(ctx, owner, repoName, ref.Object.GetSHA())
+	// Annotated tags point at a tag object, not a commit; peel (including
+	// nested tag objects) to the underlying commit.
+	objType, objSHA := ref.Object.GetType(), ref.Object.GetSHA()
+	for depth := 0; objType == "tag"; depth++ {
+		if depth >= 5 {
+			return "", fmt.Errorf("annotated tag %s is nested too deeply", tagName)
+		}
+		tag, _, err := client.Git.GetTag(ctx, owner, repoName, objSHA)
 		if err != nil {
 			return "", err
 		}
 		if tag == nil || tag.Object == nil || tag.Object.GetSHA() == "" {
 			return "", fmt.Errorf("annotated tag %s has no target SHA", tagName)
 		}
-		return tag.Object.GetSHA(), nil
+		objType, objSHA = tag.Object.GetType(), tag.Object.GetSHA()
 	}
 
-	return ref.Object.GetSHA(), nil
+	return objSHA, nil
 }
 
 func releaseVersionFromGitHubRelease(owner, repoName string, ghRelease *github.RepositoryRelease) string {
