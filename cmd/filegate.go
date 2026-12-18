@@ -11,10 +11,12 @@ import (
 
 // defaultMaxSBOMFiles is the largest number of git-tracked files in a checkout
 // that the scanner will try to generate an SBOM for. Reference points:
-// nginx ~540 files, curl ~4.7k. torvalds/linux (80k+ files, several GB)
-// exhausts the job's 1Gi memory limit inside isCCppRepo/cdxgen, which kills the
-// whole run and starves every repo scanned after it.
-const defaultMaxSBOMFiles = 10000
+// nginx ~540 files, curl ~4.7k, arangodb ~19k, nodejs/node ~57k. torvalds/linux
+// (80k+ files, several GB) exhausts the job's 1Gi memory limit inside
+// isCCppRepo/cdxgen, which kills the whole run and starves every repo scanned
+// after it. The cdxgen scan runs with ATOM_CMD=/bin/false (see
+// generateCdxgenSBOM); watch job memory on repos near this limit.
+const defaultMaxSBOMFiles = 75000
 
 // maxSBOMFiles returns the file-count gate. RELSCANNER_MAX_SBOM_FILES overrides
 // the default; 0 or a negative value disables the gate.

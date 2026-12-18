@@ -2810,6 +2810,10 @@ func generateCdxgenSBOM(repoDir string) ([]byte, error) {
 	outFile := filepath.Join(repoDir, "bom.cdx.json")
 	cmd := exec.Command("cdxgen", "-t", "cpp", "-o", outFile, "--spec-version", "1.6", repoDir)
 	cmd.Dir = repoDir
+	// ATOM_CMD overrides the command cdxgen uses to launch atom (its
+	// source-analysis helper). /bin/false makes any atom invocation fail
+	// immediately, so source analysis is skipped.
+	cmd.Env = append(os.Environ(), "ATOM_CMD=/bin/false")
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
