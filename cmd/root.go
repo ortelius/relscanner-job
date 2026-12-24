@@ -1169,6 +1169,11 @@ func processGitHubSourceReleases(ctx context.Context, dbConn database.DBConnecti
 		maxSourceReleases = backfillMaxReleases
 	}
 
+	backfill := backfillDependencies()
+	if backfill {
+		maxSourceReleases = 100
+	}
+
 	var pending []*github.RepositoryRelease
 
 	opt := &github.ListOptions{PerPage: maxSourceReleases}
@@ -1182,11 +1187,22 @@ func processGitHubSourceReleases(ctx context.Context, dbConn database.DBConnecti
 			if ghRelease.GetDraft() {
 				continue
 			}
-			if ghRelease.GetID() <= lastState.LastReleaseID {
+			if ghRelease.GetID() <= lastState.LastReleaseID && !backfill {
 				continue
 			}
 			if strings.TrimSpace(ghRelease.GetTagName()) == "" {
 				continue
+			}
+			// A backfill revisits synced releases; it does not ingest older ones.
+			if ghRelease.GetID() <= lastState.LastReleaseID {
+				version := releaseVersionFromGitHubRelease(owner, repoName, ghRelease)
+				if version == "" {
+					version = ghRelease.GetTagName()
+				}
+				exists, err := releaseAlreadySynced(ctx, dbConn, state, fmt.Sprintf("%s/%s", owner, repoName), version)
+				if err != nil || !exists {
+					continue
+				}
 			}
 
 			pending = append(pending, ghRelease)
@@ -1430,24 +1446,7 @@ func processGitHubSourceRelease(ctx context.Context, dbConn database.DBConnectio
 		return nil
 	}
 
-	for _, chartDir := range chartDirs {
-		images, tplErr := runHelmTemplateImages(chartDir)
-		if tplErr != nil {
-			log.Printf("      ⚠️  helm template failed for %s/%s %s (%s): %v", owner, repoName, tagName, filepath.Base(chartDir), tplErr)
-			continue
-		}
-		if len(images) == 0 {
-			log.Printf("      ℹ️  Helm chart %s for %s/%s %s references no container images", filepath.Base(chartDir), owner, repoName, tagName)
-			continue
-		}
-
-		log.Printf("      🔍 Helm chart %s for %s/%s %s references %d image(s)", filepath.Base(chartDir), owner, repoName, tagName, len(images))
-		for _, image := range images {
-			if err := postImageSBOMRelease(ctx, dbConn, state, image, owner, repoName, gitURL, commitSHA, isPublic, repoMapping); err != nil {
-				log.Printf("      ⚠️  failed to sync SBOM release for chart image %s (from %s/%s %s): %v", image, owner, repoName, tagName, err)
-			}
-		}
-	}
+	syncChartImages(ctx, dbConn, state, chartDirs, releaseName, version, owner, repoName, gitURL, commitSHA, isPublic, repoMapping)
 
 	return nil
 }
@@ -1789,15 +1788,15 @@ func findHelmChartDir(root string) (string, bool) {
 // container image reference from the rendered manifests. Rendering
 // in-process avoids depending on a `helm` binary being present in the
 // container image.
-func runHelmTemplateImages(chartDir string) ([]string, error) {
+func runHelmTemplateImages(chartDir string) ([]chartImage, error) {
 	manifest, err := renderHelmChartManifest(chartDir)
 	if err != nil {
 		return nil, err
 	}
-	var images []string
+	var images []chartImage
 	for _, img := range extractImagesFromManifest([]byte(manifest)) {
-		if strings.Contains(img, helmPlaceholderValue) {
-			log.Printf("      ⏭️  skipping image %s: built from a defaulted helm value", img)
+		if strings.Contains(img.Image, helmPlaceholderValue) {
+			log.Printf("      ⏭️  skipping image %s: built from a defaulted helm value", img.Image)
 			continue
 		}
 		images = append(images, img)
@@ -2113,16 +2112,22 @@ func renderHelmChartOnce(chartDir string, defaults map[string]interface{}) (stri
 // regardless of which Kind or container/initContainer it belongs to.
 var imageLineRe = regexp.MustCompile(`(?m)^\s*-?\s*image:\s*['"]?([^'"\s]+)['"]?\s*$`)
 
-func extractImagesFromManifest(manifest []byte) []string {
+func extractImagesFromManifest(manifest []byte) []chartImage {
 	seen := make(map[string]bool)
-	var images []string
-	for _, m := range imageLineRe.FindAllSubmatch(manifest, -1) {
-		img := string(m[1])
-		if img == "" || seen[img] {
+	var images []chartImage
+	chart := ""
+	for _, line := range strings.Split(string(manifest), "\n") {
+		// Helm starts every rendered document with its template's path.
+		if source, ok := strings.CutPrefix(line, "# Source: "); ok {
+			chart = chartPath(strings.TrimSpace(source))
 			continue
 		}
-		seen[img] = true
-		images = append(images, img)
+		m := imageLineRe.FindStringSubmatch(line)
+		if m == nil || seen[m[1]] {
+			continue
+		}
+		seen[m[1]] = true
+		images = append(images, chartImage{Image: m[1], Chart: chart})
 	}
 	return images
 }
@@ -2139,10 +2144,10 @@ func extractImagesFromManifest(manifest []byte) []string {
 // repo's mapped namespace. repoMapping.GitopsEndpoint IS applied, though:
 // these image releases are the actual gitops-deployed artifacts, so they're
 // what should be linked to the mapped runtime endpoint.
-func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, state *ScannerState, imageRef, sourceOwner, sourceRepoName, sourceGitURL, sourceCommit string, isPublic bool, repoMapping model.RepoMapping) error {
+func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, state *ScannerState, imageRef, sourceOwner, sourceRepoName, sourceGitURL, sourceCommit string, isPublic bool, repoMapping model.RepoMapping) (releaseDependency, error) {
 	ref, err := name.ParseReference(imageRef)
 	if err != nil {
-		return fmt.Errorf("invalid image reference %q: %w", imageRef, err)
+		return releaseDependency{}, fmt.Errorf("invalid image reference %q: %w", imageRef, err)
 	}
 
 	// CompName must carry the "org/name" shape every other release in this
@@ -2158,6 +2163,7 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 	imgOrg := resolveImageOrg(dockerImageOrg(imageRef), sourceOwner)
 	compName := fmt.Sprintf("%s/%s", imgOrg, dockerImageBasename(imageRef))
 	dockerTag := ref.Identifier()
+	dep := releaseDependency{Name: compName, Version: util.CleanVersion(dockerTag), Image: imageRef}
 
 	// Cheap DB check before any of the expensive work below (docker pull,
 	// Syft/cdxgen scan, cosign/OCI attestation lookups). A chart can
@@ -2175,7 +2181,8 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 		// and the OpenSSF scorecard are re-fetched and written to the release.
 		refreshChartImageRelease(ctx, dbConn, imageRef, compName, dockerTag)
 		syncGitopsEndpoint(ctx, dbConn, sourceOwner, compName, dockerTag, repoMapping.GitopsEndpoint)
-		return nil
+		dep.Digest = storedDockerSha(ctx, dbConn, compName, dockerTag)
+		return dep, nil
 	}
 
 	var sbomBytes []byte
@@ -2234,6 +2241,8 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 	mapping["GitUrl"] = gitURL
 	mapping["GitCommit"] = gitCommit
 
+	dep.Digest = dockerSHA
+
 	release := buildRelease(mapping, "container", isPublic)
 	populateContentSha(release)
 	attachScorecard(release)
@@ -2243,13 +2252,13 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 	req := model.ReleaseWithSBOM{ProjectRelease: *release, SBOM: *sbomObj}
 
 	if err := postRelease(serverURL, req); err != nil {
-		return err
+		return dep, err
 	}
 	markReleaseSynced(state, compName, dockerTag)
 	syncGitopsEndpoint(ctx, dbConn, sourceOwner, compName, dockerTag, repoMapping.GitopsEndpoint)
 
 	log.Printf("      🚀 Chart image release %s synced (SHA: %s)", imageRef, release.ContentSha)
-	return nil
+	return dep, nil
 }
 
 // qualifyGitopsEndpoint turns the endpoint name a user mapped a repo to into

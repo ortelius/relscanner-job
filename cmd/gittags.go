@@ -351,6 +351,9 @@ func processGitTagRelease(ctx context.Context, dbConn database.DBConnection, cli
 	for _, sha := range known {
 		if sha == commitSHA {
 			log.Printf("      ⏭️  Tag release %s %s already synced at commit %s, skipping", releaseName, version, commitSHA)
+			if backfillDependencies() {
+				return backfillTagDependencies(ctx, dbConn, state, token, owner, repoName, tag, commitSHA, isPublic, repoMapping)
+			}
 			return nil
 		}
 	}
@@ -420,18 +423,28 @@ func processGitTagRelease(ctx context.Context, dbConn database.DBConnection, cli
 	// separate releases with their own SBOMs; they are not merged into the
 	// source SBOM above.
 	if chartDir, ok := findHelmChartDir(tempDir); ok {
-		images, tplErr := runHelmTemplateImages(chartDir)
-		if tplErr != nil {
-			log.Printf("      ⚠️  helm template failed for %s %s (%s): %v", releaseName, tagName, chartDir, tplErr)
-			return nil
-		}
-		for _, image := range images {
-			if err := postImageSBOMRelease(ctx, dbConn, state, image, owner, repoName, gitURL, commitSHA, isPublic, repoMapping); err != nil {
-				log.Printf("      ⚠️  failed to sync SBOM release for chart image %s (from %s %s): %v", image, releaseName, tagName, err)
-			}
-		}
+		syncChartImages(ctx, dbConn, state, []string{chartDir}, releaseName, version, owner, repoName, gitURL, commitSHA, isPublic, repoMapping)
 	}
 
+	return nil
+}
+
+// backfillTagDependencies records the chart dependencies of an already synced
+// tag release without rebuilding its SBOM.
+func backfillTagDependencies(ctx context.Context, dbConn database.DBConnection, state *ScannerState, token, owner, repoName string, tag gitVersionTag, commitSHA string, isPublic bool, repoMapping model.RepoMapping) error {
+	tempDir, err := os.MkdirTemp("", "relscanner-tag-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tempDir)
+
+	if err := gitCloneCheckoutTag(githubCloneURL(token, owner, repoName), tag.TagName, commitSHA, tempDir); err != nil {
+		return fmt.Errorf("failed to check out tag %s: %w", tag.TagName, err)
+	}
+	if chartDir, ok := findHelmChartDir(tempDir); ok {
+		gitURL := fmt.Sprintf("https://github.com/%s/%s", owner, repoName)
+		syncChartImages(ctx, dbConn, state, []string{chartDir}, fmt.Sprintf("%s/%s", owner, repoName), tag.Version, owner, repoName, gitURL, commitSHA, isPublic, repoMapping)
+	}
 	return nil
 }
 

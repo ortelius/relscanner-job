@@ -71,6 +71,15 @@ Scan state lives in a single ArangoDB document at `metadata/relscanner_state` â€
 
 > **Collision warning:** this shares the `metadata` collection with the [`osvdev-job`](https://github.com/ortelius/osvdev-job) CronJob's per-ecosystem high-water marks and the backend's generic `GET/PUT /api/v1/metadata/:key` API. Avoid using the key `relscanner_state` through that API â€” doing so will corrupt or reset this job's scan state.
 
+## Release Dependencies
+
+Each image found in a release's Helm chart is synced as its own release, and the
+list is stored in the parent release's `dependencies` field.
+
+Releases synced before this existed can be filled in by running the job once with
+`RELSCANNER_BACKFILL_DEPENDENCIES=true`. It revisits up to 100 of each
+repository's GitHub releases, and the selected tags of forks without releases.
+
 ## Configuration
 
 | Environment Variable | Default | Description |
