@@ -2352,6 +2352,11 @@ func syncGitopsEndpoint(ctx context.Context, dbConn database.DBConnection, owner
 	sync.ReleaseVersion = releaseVersion
 	if _, err := dbConn.Collections["sync"].CreateDocument(ctx, sync); err != nil {
 		log.Printf("      ⚠️  failed to sync gitops endpoint %s for %s@%s: %v", endpointName, releaseName, releaseVersion, err)
+		return
+	}
+	// The dashboard reads endpoint counts from the release's stored stats.
+	if err := database.RefreshReleaseStats(ctx, dbConn.Database, releaseName); err != nil {
+		log.Printf("      ⚠️  %v", err)
 	}
 }
 
