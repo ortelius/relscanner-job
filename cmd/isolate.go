@@ -4,6 +4,10 @@ package cmd
 // runs out of memory fails on its own and the run carries on. Failures are
 // stored in the metadata collection, where the backend reads them for the
 // organization cards.
+//
+// The CronJob kills the whole run at its activeDeadlineSeconds (13 minutes), so
+// scanning stops within a budget that ends before then, and the repositories
+// that have waited longest go first.
 
 import (
 	"bytes"
@@ -15,6 +19,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,8 +31,15 @@ import (
 )
 
 const (
-	defaultScanTimeout = 30 * time.Minute
-	defaultRetryAfter  = 24 * time.Hour
+	defaultScanTimeout = 8 * time.Minute
+	// defaultScanBudget leaves time before the job deadline for the steps that
+	// follow the scans.
+	defaultScanBudget = 10 * time.Minute
+	// minScanTime is the least time worth starting a scan with.
+	minScanTime = time.Minute
+
+	attemptsKey       = "relscanner_attempts"
+	defaultRetryAfter = 24 * time.Hour
 
 	// setupExitCode marks a child that could not start scanning, which says
 	// nothing about the repository.
@@ -112,6 +124,24 @@ func durationFromEnv(name string, fallback time.Duration) time.Duration {
 	return d
 }
 
+var errTimedOut = errors.New("took longer than")
+
+// scanLimit is how long a scan starting now may run, and false when too little
+// of the budget is left to start one.
+func scanLimit(remaining, timeout time.Duration) (time.Duration, bool) {
+	if remaining < minScanTime && remaining < timeout {
+		return 0, false
+	}
+	return min(remaining, timeout), true
+}
+
+// sortByWait puts repositories that have never been scanned first, then those
+// scanned longest ago. attempts holds RFC3339 times by status key.
+func sortByWait(queue []scanRequest, attempts map[string]string) {
+	at := func(r scanRequest) string { return attempts[scanStatusKey(r.Provider, r.Owner, r.Name)] }
+	sort.SliceStable(queue, func(i, j int) bool { return at(queue[i]) < at(queue[j]) })
+}
+
 // runIsolated runs one child to completion and returns why it failed, or nil.
 // The child gets its own temp directory, removed afterwards even if the child
 // was killed before it could clean up.
@@ -135,7 +165,7 @@ func runIsolated(ctx context.Context, timeout time.Duration, stdin []byte, exe s
 
 	err = child.Run()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("took longer than %s", timeout)
+		return fmt.Errorf("%w %s", errTimedOut, timeout)
 	}
 	return err
 }
@@ -144,6 +174,8 @@ type isolatedScanner struct {
 	ctx        context.Context
 	db         database.DBConnection
 	seen       map[string]bool
+	queue      []scanRequest
+	deadline   time.Time // no scan runs past this
 	timeout    time.Duration
 	retryAfter time.Duration
 }
@@ -151,18 +183,46 @@ type isolatedScanner struct {
 func newIsolatedScanner(ctx context.Context, db database.DBConnection) *isolatedScanner {
 	return &isolatedScanner{
 		ctx: ctx, db: db, seen: map[string]bool{},
+		deadline:   time.Now().Add(durationFromEnv("RELSCANNER_SCAN_BUDGET", defaultScanBudget)),
 		timeout:    durationFromEnv("RELSCANNER_SCAN_TIMEOUT", defaultScanTimeout),
 		retryAfter: durationFromEnv("RELSCANNER_RETRY_AFTER", defaultRetryAfter),
 	}
 }
 
-// scan scans one repository, at most once per run.
-func (s *isolatedScanner) scan(req scanRequest) {
+// add queues one repository, at most once per run.
+func (s *isolatedScanner) add(req scanRequest) {
 	key := scanStatusKey(req.Provider, req.Owner, req.Name)
-	if s.ctx.Err() != nil || s.seen[key] || repoSkipped(req.Owner, req.Name) {
+	if s.seen[key] || repoSkipped(req.Owner, req.Name) {
 		return
 	}
 	s.seen[key] = true
+	s.queue = append(s.queue, req)
+}
+
+// run scans the queue until it is done or the budget is spent.
+func (s *isolatedScanner) run() {
+	attempts, err := s.loadAttempts()
+	if err != nil {
+		log.Printf("⚠️  could not read when repositories were last scanned: %v", err)
+	}
+	sortByWait(s.queue, attempts)
+
+	for i, req := range s.queue {
+		if s.ctx.Err() != nil {
+			return
+		}
+		limit, ok := scanLimit(time.Until(s.deadline), s.timeout)
+		if !ok {
+			log.Printf("⏱️  Time budget spent; %d repositories are left for the next run", len(s.queue)-i)
+			return
+		}
+		s.scan(req, limit)
+	}
+}
+
+// scan scans one repository for at most limit.
+func (s *isolatedScanner) scan(req scanRequest, limit time.Duration) {
+	key := scanStatusKey(req.Provider, req.Owner, req.Name)
 	repo := req.Owner + "/" + req.Name
 
 	previous, err := s.load(key)
@@ -200,11 +260,24 @@ func (s *isolatedScanner) scan(req scanRequest) {
 		return
 	}
 
-	err = runIsolated(s.ctx, s.timeout, input, exe, "scan-repo")
+	started := time.Now()
+	err = runIsolated(s.ctx, limit, input, exe, "scan-repo")
+	log.Printf("      ⏱️  %s took %s", repo, time.Since(started).Round(time.Second))
+
+	// Being interrupted, or cut short by the run's budget, is not the
+	// repository's fault. It keeps its place at the front of the queue.
+	if s.ctx.Err() != nil || (errors.Is(err, errTimedOut) && limit < s.timeout) {
+		if previous != nil {
+			s.save(*previous)
+		} else {
+			s.remove(key)
+		}
+		return
+	}
+	s.recordAttempt(key)
+
 	var exit *exec.ExitError
 	switch {
-	case s.ctx.Err() != nil: // interrupted by the operator
-		s.remove(key)
 	case err == nil:
 		s.remove(key)
 	case errors.As(err, &exit) && exit.ExitCode() == setupExitCode:
@@ -223,6 +296,29 @@ func (s *isolatedScanner) fail(status scanStatus, reason string) {
 	status.Reason = reason
 	status.FailedAt = time.Now().UTC().Format(time.RFC3339)
 	s.save(status)
+}
+
+func (s *isolatedScanner) loadAttempts() (map[string]string, error) {
+	cursor, err := s.db.Database.Query(context.Background(), `RETURN DOCUMENT("metadata", @key).attempts`,
+		&arangodb.QueryOptions{BindVars: map[string]interface{}{"key": attemptsKey}})
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close()
+	attempts := map[string]string{}
+	if cursor.HasMore() {
+		if _, err := cursor.ReadDocument(context.Background(), &attempts); err != nil {
+			return nil, err
+		}
+	}
+	return attempts, nil
+}
+
+// recordAttempt is saved after each scan, so a killed run does not lose it.
+func (s *isolatedScanner) recordAttempt(key string) {
+	s.write(`UPSERT { _key: @doc } INSERT { _key: @doc, attempts: { [@key]: @at } }
+		UPDATE { attempts: { [@key]: @at } } IN metadata OPTIONS { mergeObjects: true }`,
+		map[string]interface{}{"doc": attemptsKey, "key": key, "at": time.Now().UTC().Format(time.RFC3339)})
 }
 
 func (s *isolatedScanner) load(key string) (*scanStatus, error) {

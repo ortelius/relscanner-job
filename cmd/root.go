@@ -404,7 +404,7 @@ func runScanner(_ *cobra.Command, _ []string) error {
 					continue
 				}
 
-				scanner.scan(scanRequest{
+				scanner.add(scanRequest{
 					Provider: trackedRepo.Provider, Owner: trackedRepo.Owner, Name: trackedRepo.Name,
 					Token: token, IsPublic: !trackedRepo.Private, Mapping: trackedRepo.Mapping,
 				})
@@ -436,12 +436,15 @@ func runScanner(_ *cobra.Command, _ []string) error {
 
 			log.Printf("   🌐 [Pass 3] Processing public repo %s/%s/%s", repo.Provider, repo.Owner, repo.Name)
 
-			scanner.scan(scanRequest{
+			scanner.add(scanRequest{
 				Provider: repo.Provider, Owner: repo.Owner, Name: repo.Name,
 				Token: token, IsPublic: true,
 			})
 		}
 	}
+
+	// Passes 1 to 3 only queued repositories; scan them now.
+	scanner.run()
 
 	saveScannerState(ctx, &dbConn, state)
 
@@ -619,7 +622,7 @@ func processUserInstallation(user model.User, scanner *isolatedScanner) error {
 				}
 				repoMapping := lookupRepoMapping(user.GitHubRepoMappings, owner, repoName)
 
-				scanner.scan(scanRequest{
+				scanner.add(scanRequest{
 					Provider: "github", Owner: owner, Name: repoName,
 					Token: token, IsPublic: !repo.GetPrivate(), Mapping: repoMapping,
 				})
