@@ -22,6 +22,7 @@ import (
 	neturl "net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -348,6 +349,11 @@ func runScanner(_ *cobra.Command, _ []string) error {
 		state = newScannerState()
 	}
 
+	// Repositories are scanned in child processes, which save their own state.
+	interruptible, stop := signal.NotifyContext(ctx, os.Interrupt)
+	defer stop()
+	scanner := newIsolatedScanner(interruptible, dbConn)
+
 	// ----------------------------------------------------------------
 	// Pass 1: Process repos from GitHub App installations (existing flow)
 	// ----------------------------------------------------------------
@@ -366,7 +372,7 @@ func runScanner(_ *cobra.Command, _ []string) error {
 		for userCursor.HasMore() {
 			var user model.User
 			if _, err := userCursor.ReadDocument(ctx, &user); err == nil {
-				processUserInstallation(ctx, dbConn, user, state)
+				processUserInstallation(user, scanner)
 			}
 		}
 	}
@@ -398,18 +404,10 @@ func runScanner(_ *cobra.Command, _ []string) error {
 					continue
 				}
 
-				switch trackedRepo.Provider {
-				case "github":
-					if err := processTrackedGitHubRepo(ctx, dbConn, token, trackedRepo.Owner, trackedRepo.Name, !trackedRepo.Private, state, trackedRepo.Mapping); err != nil {
-						log.Printf("⚠️  error processing %s/%s: %v", trackedRepo.Owner, trackedRepo.Name, err)
-					}
-				case "gitlab":
-					if err := processGitLabRepo(token, trackedRepo.Owner, trackedRepo.Name, !trackedRepo.Private, state.ProcessedRepos); err != nil {
-						log.Printf("⚠️  error processing gitlab %s/%s: %v", trackedRepo.Owner, trackedRepo.Name, err)
-					}
-				default:
-					log.Printf("⚠️  unknown provider %q for %s/%s", trackedRepo.Provider, trackedRepo.Owner, trackedRepo.Name)
-				}
+				scanner.scan(scanRequest{
+					Provider: trackedRepo.Provider, Owner: trackedRepo.Owner, Name: trackedRepo.Name,
+					Token: token, IsPublic: !trackedRepo.Private, Mapping: trackedRepo.Mapping,
+				})
 			}
 		}
 	}
@@ -438,18 +436,10 @@ func runScanner(_ *cobra.Command, _ []string) error {
 
 			log.Printf("   🌐 [Pass 3] Processing public repo %s/%s/%s", repo.Provider, repo.Owner, repo.Name)
 
-			switch repo.Provider {
-			case "github":
-				if err := processTrackedGitHubRepo(ctx, dbConn, token, repo.Owner, repo.Name, true, state, model.RepoMapping{}); err != nil {
-					log.Printf("      ⚠️  error processing public github %s/%s: %v", repo.Owner, repo.Name, err)
-				}
-			case "gitlab":
-				if err := processGitLabRepo(token, repo.Owner, repo.Name, true, state.ProcessedRepos); err != nil {
-					log.Printf("      ⚠️  error processing public gitlab %s/%s: %v", repo.Owner, repo.Name, err)
-				}
-			default:
-				log.Printf("      ⚠️  unknown provider %q for system repo %s/%s", repo.Provider, repo.Owner, repo.Name)
-			}
+			scanner.scan(scanRequest{
+				Provider: repo.Provider, Owner: repo.Owner, Name: repo.Name,
+				Token: token, IsPublic: true,
+			})
 		}
 	}
 
@@ -595,7 +585,8 @@ func processTrackedGitHubRepo(ctx context.Context, dbConn database.DBConnection,
 // artifact-namespace/gitops-endpoint mapping entered per repo on the
 // welcome page (keyed by full_name), looked up per repo below so it keeps
 // applying to releases discovered on every future scan cycle.
-func processUserInstallation(ctx context.Context, dbConn database.DBConnection, user model.User, state *ScannerState) error {
+func processUserInstallation(user model.User, scanner *isolatedScanner) error {
+	ctx := context.Background()
 	token, err := getInstallationToken(envAppID, envPrivateKey, user.GitHubInstallationID)
 	if err != nil {
 		return err
@@ -628,9 +619,10 @@ func processUserInstallation(ctx context.Context, dbConn database.DBConnection, 
 				}
 				repoMapping := lookupRepoMapping(user.GitHubRepoMappings, owner, repoName)
 
-				if err := processRepoReleaseDiscovery(ctx, dbConn, client, token, owner, repoName, repo, !repo.GetPrivate(), state, repoMapping); err != nil {
-					log.Printf("      ⚠️  source-release scan skipped for %s/%s: %v", owner, repoName, err)
-				}
+				scanner.scan(scanRequest{
+					Provider: "github", Owner: owner, Name: repoName,
+					Token: token, IsPublic: !repo.GetPrivate(), Mapping: repoMapping,
+				})
 			}
 		}
 		if resp.NextPage == 0 {
