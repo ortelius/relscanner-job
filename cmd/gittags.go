@@ -34,7 +34,7 @@ const maxGitTagReleases = 5
 // maxTagListPages bounds GitHub tag pagination (100 tags per page).
 const maxTagListPages = 100
 
-// forkReleaseRequest is the release payload posted for fork-derived releases.
+// forkReleaseRequest is the release payload posted for tag-based releases.
 // The embedded ReleaseWithSBOM flattens to the exact JSON the API already
 // accepts; the extra provenance fields are additive. NOTE: the backend
 // model.ProjectRelease must declare release_source / is_fork / upstream_repo
@@ -246,7 +246,8 @@ func hasGitHubReleases(ctx context.Context, client *github.Client, owner, repoNa
 
 // processRepoReleaseDiscovery selects the release source for a repository:
 //
-//	non-fork:                       workflow runs + GitHub Releases (unchanged)
+//	non-fork:                       workflow runs + GitHub Releases
+//	non-fork with neither:          Git version tags
 //	fork with GitHub Releases:      GitHub Releases only
 //	fork without GitHub Releases:   Git version tags only
 //	fork without releases or tags:  skipped (logged)
@@ -258,7 +259,26 @@ func processRepoReleaseDiscovery(ctx context.Context, dbConn database.DBConnecti
 		if err := processSingleRepo(ctx, dbConn, client, token, owner, repoName, isPublic, state.ProcessedRepos, state.TouchedRepos, repoMapping); err != nil {
 			log.Printf("      ⚠️  workflow scan skipped for %s/%s: %v", owner, repoName, err)
 		}
-		return processGitHubSourceReleases(ctx, dbConn, client, token, owner, repoName, isPublic, state, repoMapping)
+		if err := processGitHubSourceReleases(ctx, dbConn, client, token, owner, repoName, isPublic, state, repoMapping); err != nil {
+			return err
+		}
+		if repoSkipped(owner, repoName) {
+			return nil
+		}
+
+		// Tags are the fallback for repositories that publish nothing else.
+		// Skipping those with releases from another source avoids listing the
+		// same software twice under different version names.
+		hasReleases, err := hasGitHubReleases(ctx, client, owner, repoName)
+		if err != nil || hasReleases {
+			return err
+		}
+		other, err := hasNonTagReleases(ctx, dbConn, fmt.Sprintf("%s/%s", owner, repoName))
+		if err != nil || other {
+			return err
+		}
+		log.Printf("      No releases for %s/%s; using Git tag-based release discovery", owner, repoName)
+		return processGitTagReleases(ctx, dbConn, client, token, owner, repoName, "", isPublic, state, repoMapping)
 	}
 
 	if repoSkipped(owner, repoName) {
@@ -298,8 +318,22 @@ func processRepoReleaseDiscovery(ctx context.Context, dbConn database.DBConnecti
 	return processGitTagReleases(ctx, dbConn, client, token, owner, repoName, upstream, isPublic, state, repoMapping)
 }
 
+// hasNonTagReleases reports whether a release with this name was stored from
+// anything other than a Git tag, such as a workflow build.
+func hasNonTagReleases(ctx context.Context, dbConn database.DBConnection, releaseName string) (bool, error) {
+	query := `FOR r IN release FILTER r.name == @name AND r.release_source != @tag LIMIT 1 RETURN 1`
+	cursor, err := dbConn.Database.Query(ctx, query, &arangodb.QueryOptions{
+		BindVars: map[string]interface{}{"name": releaseName, "tag": ReleaseSourceGitTag},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to look up releases of %s: %w", releaseName, err)
+	}
+	defer cursor.Close()
+	return cursor.HasMore(), nil
+}
+
 // processGitTagReleases syncs the latest maxGitTagReleases version tags of a
-// fork that has no GitHub Releases.
+// repository that has no GitHub Releases. upstream is empty unless it is a fork.
 func processGitTagReleases(ctx context.Context, dbConn database.DBConnection, client *github.Client, token, owner, repoName, upstream string, isPublic bool, state *ScannerState, repoMapping model.RepoMapping) error {
 	tags, err := listQualifyingVersionTags(ctx, client, owner, repoName)
 	if err != nil {
@@ -307,7 +341,7 @@ func processGitTagReleases(ctx context.Context, dbConn database.DBConnection, cl
 	}
 	log.Printf("      Found %d qualifying version tags", len(tags))
 	if len(tags) == 0 {
-		log.Printf("      ⏭️  Skipping fork %s/%s: no GitHub Releases and no qualifying version tags", owner, repoName)
+		log.Printf("      ⏭️  Skipping %s/%s: no GitHub Releases and no qualifying version tags", owner, repoName)
 		return nil
 	}
 
@@ -409,7 +443,7 @@ func processGitTagRelease(ctx context.Context, dbConn database.DBConnection, cli
 	req := forkReleaseRequest{
 		ReleaseWithSBOM: model.ReleaseWithSBOM{ProjectRelease: *release, SBOM: *sbomObj},
 		ReleaseSource:   ReleaseSourceGitTag,
-		IsFork:          true,
+		IsFork:          upstream != "",
 		UpstreamRepo:    upstream,
 	}
 
