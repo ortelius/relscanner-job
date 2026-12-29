@@ -72,7 +72,8 @@ func TestDecideScan(t *testing.T) {
 	}{
 		"never failed":     {nil, actionScan},
 		"running now":      {&scanStatus{Status: statusRunning, StartedAt: ago(time.Minute)}, actionSkip},
-		"left running":     {&scanStatus{Status: statusRunning, StartedAt: ago(time.Hour)}, actionMarkDead},
+		"left running":     {&scanStatus{Status: statusRunning, StartedAt: ago(time.Hour)}, actionScan},
+		"left twice":       {&scanStatus{Status: statusRunning, StartedAt: ago(time.Hour), Interrupted: true}, actionMarkDead},
 		"failed recently":  {&scanStatus{Status: statusFailed, FailedAt: ago(time.Hour)}, actionSkip},
 		"failed yesterday": {&scanStatus{Status: statusFailed, FailedAt: ago(25 * time.Hour)}, actionScan},
 	} {

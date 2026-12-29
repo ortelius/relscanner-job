@@ -73,6 +73,8 @@ type scanStatus struct {
 	Reason    string `json:"reason"` // why the last attempt failed
 	StartedAt string `json:"started_at"`
 	FailedAt  string `json:"failed_at"`
+	// Interrupted is set while retrying a scan that a stopped run left unfinished.
+	Interrupted bool `json:"interrupted"`
 }
 
 type scanAction int
@@ -80,7 +82,7 @@ type scanAction int
 const (
 	actionScan scanAction = iota
 	actionSkip
-	actionMarkDead // an earlier run stopped while scanning this repository
+	actionMarkDead // runs have twice stopped while scanning this repository
 )
 
 func decideScan(previous *scanStatus, now time.Time, timeout, retryAfter time.Duration) scanAction {
@@ -98,6 +100,11 @@ func decideScan(previous *scanStatus, now time.Time, timeout, retryAfter time.Du
 		// A young marker may belong to a run that is still going.
 		if since(previous.StartedAt) <= timeout+time.Minute {
 			return actionSkip
+		}
+		// A run can stop for reasons unrelated to the repository (job
+		// deadline, redeploy), so it gets one more try.
+		if !previous.Interrupted {
+			return actionScan
 		}
 		return actionMarkDead
 	}
@@ -236,6 +243,7 @@ func (s *isolatedScanner) scan(req scanRequest, limit time.Duration) {
 	}
 	if previous != nil {
 		status.Reason = previous.Reason // stays on the card while retrying
+		status.Interrupted = previous.Status == statusRunning
 	}
 
 	switch decideScan(previous, time.Now().UTC(), s.timeout, s.retryAfter) {
@@ -243,7 +251,7 @@ func (s *isolatedScanner) scan(req scanRequest, limit time.Duration) {
 		log.Printf("      ⏭️  Skipping %s: it failed recently or another run is scanning it", repo)
 		return
 	case actionMarkDead:
-		s.fail(*previous, "the scanner stopped while scanning it, possibly out of memory")
+		s.fail(*previous, "the scanner twice stopped before finishing it, possibly out of memory")
 		return
 	case actionScan:
 	}
