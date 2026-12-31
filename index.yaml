@@ -2,6 +2,17 @@ apiVersion: v1
 entries:
   relscanner-job:
   - apiVersion: v2
+    appVersion: 12.0.1283
+    created: "2026-12-31T17:51:47.70670774Z"
+    description: Release Scanner Worker
+    digest: 7c85b6586151e0b084a5059dd7f4461381226395ceb1e7427fd91c101b570b2d
+    icon: https://ortelius.github.io/parent-charts/ortelius.svg
+    name: relscanner-job
+    type: application
+    urls:
+    - https://github.com/ortelius/relscanner-job/releases/download/v12.0.1283/relscanner-job-12.0.1283.tgz
+    version: 12.0.1283
+  - apiVersion: v2
     appVersion: 12.0.1279
     created: "2026-12-29T19:40:27.063190438Z"
     description: Release Scanner Worker
@@ -562,4 +573,4 @@ entries:
     urls:
     - https://github.com/ortelius/relscanner-job/releases/download/v12.0.18/relscanner-job-12.0.18.tgz
     version: 12.0.18
-generated: "2026-12-29T19:40:27.06272611Z"
+generated: "2026-12-31T17:51:47.705781982Z"
