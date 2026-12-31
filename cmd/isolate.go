@@ -44,6 +44,9 @@ const (
 	// setupExitCode marks a child that could not start scanning, which says
 	// nothing about the repository.
 	setupExitCode = 10
+	// incompleteExitCode marks a scan that finished with something left to
+	// retry, so the repository must not be treated as unchanged.
+	incompleteExitCode = 11
 
 	statusRunning = "running"
 	statusFailed  = "failed"
@@ -76,6 +79,10 @@ type scanStatus struct {
 	// Interrupted is set while retrying a scan that a stopped run left unfinished.
 	Interrupted bool `json:"interrupted"`
 }
+
+// scanIncomplete is set in a child, which scans a single repository, when
+// something failed that a later scan should retry.
+var scanIncomplete bool
 
 type scanAction int
 
@@ -246,6 +253,18 @@ func (s *isolatedScanner) scan(req scanRequest, limit time.Duration) {
 		status.Interrupted = previous.Status == statusRunning
 	}
 
+	// GitLab repositories and backfill runs are always scanned, as is anything
+	// with a failed or unfinished status.
+	var probe *repoProbe
+	if previous == nil && req.Provider == "github" && !backfillDependencies() {
+		var same bool
+		if probe, same = s.probe(req); same {
+			log.Printf("      ⏭️  %s is unchanged since its last scan", repo)
+			s.recordAttempt(key) // it has had its turn in the queue
+			return
+		}
+	}
+
 	switch decideScan(previous, time.Now().UTC(), s.timeout, s.retryAfter) {
 	case actionSkip:
 		log.Printf("      ⏭️  Skipping %s: it failed recently or another run is scanning it", repo)
@@ -255,6 +274,9 @@ func (s *isolatedScanner) scan(req scanRequest, limit time.Duration) {
 		return
 	case actionScan:
 	}
+
+	// Checking for changes used some of the budget.
+	limit = min(limit, max(time.Until(s.deadline), time.Second))
 
 	s.save(status)
 	input, err := json.Marshal(req)
@@ -288,6 +310,10 @@ func (s *isolatedScanner) scan(req scanRequest, limit time.Duration) {
 	switch {
 	case err == nil:
 		s.remove(key)
+		s.saveProbe(req, probe)
+	case errors.As(err, &exit) && exit.ExitCode() == incompleteExitCode:
+		s.remove(key)
+		s.remove(probeKey(req))
 	case errors.As(err, &exit) && exit.ExitCode() == setupExitCode:
 		log.Printf("⚠️  the scan of %s could not start", repo)
 		s.remove(key)
@@ -296,6 +322,87 @@ func (s *isolatedScanner) scan(req scanRequest, limit time.Duration) {
 	default:
 		s.fail(status, err.Error())
 	}
+}
+
+// probe reads the repository's current state and reports whether it matches the
+// last complete scan. It returns nil when the state could not be read, in which
+// case the repository is scanned.
+func (s *isolatedScanner) probe(req scanRequest) (*repoProbe, bool) {
+	var previous *repoProbe
+	cursor, err := s.db.Database.Query(context.Background(), `RETURN DOCUMENT("metadata", @key)`,
+		&arangodb.QueryOptions{BindVars: map[string]interface{}{"key": probeKey(req)}})
+	if err != nil {
+		log.Printf("⚠️  could not read the last scan of %s/%s: %v", req.Owner, req.Name, err)
+		return nil, false
+	}
+	defer cursor.Close()
+	if cursor.HasMore() {
+		if _, err := cursor.ReadDocument(context.Background(), &previous); err != nil {
+			previous = nil
+		}
+	}
+
+	current, err := probeRepo(s.ctx, req.Token, githubCloneURL(req.Token, req.Owner, req.Name), req.Owner, req.Name, previous)
+	if err != nil {
+		log.Printf("      ⚠️  could not check %s/%s for changes, scanning it: %v", req.Owner, req.Name, err)
+		return nil, false
+	}
+	if current.Local, err = s.localState(req); err != nil {
+		log.Printf("      ⚠️  could not check %s/%s for changes, scanning it: %v", req.Owner, req.Name, err)
+		return nil, false
+	}
+	if !unchanged(previous, current, time.Now()) {
+		return &current, false
+	}
+	// Keep the newest ETags, but not the time of the last full scan.
+	current.Key, current.Type, current.ScannedAt = probeKey(req), probeType, previous.ScannedAt
+	s.writeProbe(current)
+	return &current, true
+}
+
+// localState fingerprints the watermarks and mapping of a repository.
+func (s *isolatedScanner) localState(req scanRequest) (string, error) {
+	cursor, err := s.db.Database.Query(context.Background(), `
+		LET state = DOCUMENT("metadata/relscanner_state")
+		RETURN [state.processed_repos[@repo], state.processed_releases[@repo].last_release_id]`,
+		&arangodb.QueryOptions{BindVars: map[string]interface{}{"repo": fmt.Sprintf("github/%s/%s", req.Owner, req.Name)}})
+	if err != nil {
+		return "", err
+	}
+	defer cursor.Close()
+	var watermarks []*int64
+	if _, err := cursor.ReadDocument(context.Background(), &watermarks); err != nil {
+		return "", err
+	}
+	local, err := json.Marshal([]interface{}{watermarks, req.Mapping, req.IsPublic})
+	return digest(string(local)), err
+}
+
+// saveProbe records a complete scan. The GitHub state is the one read before the
+// scan, so anything published during it is picked up next time.
+func (s *isolatedScanner) saveProbe(req scanRequest, probe *repoProbe) {
+	if probe == nil {
+		return
+	}
+	local, err := s.localState(req)
+	if err != nil {
+		log.Printf("⚠️  could not record the scan of %s/%s: %v", req.Owner, req.Name, err)
+		return
+	}
+	probe.Key, probe.Type, probe.Local = probeKey(req), probeType, local
+	probe.ScannedAt = time.Now().UTC().Format(time.RFC3339)
+	s.writeProbe(*probe)
+}
+
+func (s *isolatedScanner) writeProbe(probe repoProbe) {
+	s.write(`UPSERT { _key: @doc._key } INSERT @doc REPLACE @doc IN metadata`,
+		map[string]interface{}{"doc": probe})
+}
+
+const probeType = "scan_probe"
+
+func probeKey(req scanRequest) string {
+	return "probe:" + scanStatusKey(req.Provider, req.Owner, req.Name)
 }
 
 func (s *isolatedScanner) fail(status scanStatus, reason string) {
@@ -408,9 +515,14 @@ func scanOneRepo(input io.Reader) error {
 	}
 	if err != nil {
 		log.Printf("⚠️  error processing %s/%s/%s: %v", req.Provider, req.Owner, req.Name, err)
+		scanIncomplete = true
 	}
 	if err := saveScannerState(ctx, &dbConn, state); err != nil {
 		log.Printf("⚠️  could not save scanner state: %v", err)
+		scanIncomplete = true
+	}
+	if scanIncomplete {
+		os.Exit(incompleteExitCode)
 	}
 	return nil
 }

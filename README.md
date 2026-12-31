@@ -48,6 +48,33 @@ See the [backend repo's README](https://github.com/ortelius/ortelius#connect-you
 
 The CronJob runs every 15 minutes by default (`*/15 * * * *`) with `concurrencyPolicy: Forbid` to prevent overlapping runs during long scans.
 
+## Skipping Unchanged Work
+
+The job still runs every 15 minutes, but first checks each GitHub repository's
+releases, successful workflow runs and tags. A repository with none of these
+changed since its last complete scan is not scanned. It is scanned anyway after
+24 hours, after a failure, or when its watermark or mapping changes. GitLab
+repositories are always scanned.
+
+Lifecycle maintenance runs when releases or their CVE links change, and at least
+daily. Existing scorecards are refreshed daily.
+
+## Tag-Driven Discovery
+
+GitHub repositories with version tags or releases get one release per tag. The
+first scan takes the newest 5; after that every new or moved tag is processed.
+The SBOM comes from the release assets, then the image built for the tagged
+commit, then the source. Python projects with `pyproject.toml` and no
+`requirements.txt` are resolved with `uv`. Helm chart images are synced as before.
+
+Repositories with neither tags nor releases still use workflow runs, so untagged
+images built by tagged repositories are no longer picked up.
+
+| Environment Variable | Default | Description |
+|---|---|---|
+| `RELSCANNER_TAG_SETTLE` | `1h` | How long a new tag with no GitHub release waits for one |
+| `RELSCANNER_MAX_TAG_ATTEMPTS` | `5` | Failed attempts before a tag is given up |
+
 ## SBOM Acquisition Priority
 
 The exact order depends on whether the scanner is working from a **container image** (workflow-run path) or a **GitHub Release** (release-asset path), but both fall back through roughly the same tiers before giving up:

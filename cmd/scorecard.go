@@ -240,7 +240,7 @@ func refreshChartImageRelease(ctx context.Context, dbConn database.DBConnection,
 // stamping it on historical releases would misstate what they scored. A repo
 // with no scorecard, or a failed lookup, never clears a scorecard a release
 // already has. Lookups are shared per repo via scorecardCache.
-func refreshLatestReleaseScorecards(ctx context.Context, dbConn database.DBConnection) {
+func refreshLatestReleaseScorecards(ctx context.Context, dbConn database.DBConnection) bool {
 	query := `
 		FOR r IN release
 			FILTER r.is_latest == true AND r.giturl != null AND r.giturl != ""
@@ -249,7 +249,7 @@ func refreshLatestReleaseScorecards(ctx context.Context, dbConn database.DBConne
 	cursor, err := dbConn.Database.Query(ctx, query, nil)
 	if err != nil {
 		log.Printf("⚠️  [Pass 5] scorecard refresh query failed: %v", err)
-		return
+		return false
 	}
 
 	type latestRelease struct {
@@ -282,4 +282,5 @@ func refreshLatestReleaseScorecards(ctx context.Context, dbConn database.DBConne
 		updated++
 	}
 	log.Printf("✅ [Pass 5] Scorecard refresh complete: %d of %d latest releases updated, %d without an available scorecard", updated, len(releases), missing)
+	return true
 }

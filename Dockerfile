@@ -33,6 +33,9 @@ RUN microdnf update -y && \
     microdnf install -y \
       ca-certificates \
       git \
+      python3 \
+      tar \
+      gzip \
     && microdnf clean all \
     && rm -rf /var/cache/dnf /var/cache/yum
 
@@ -46,6 +49,19 @@ RUN ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/') && \
     install -m 0755 "${ASSET}" /usr/local/bin/cdxgen && \
     cdxgen --version && \
     rm -rf "${ASSET}" "${ASSET}.sha256" /tmp/caxa
+
+ENV UV_VERSION=0.14.0
+
+RUN ASSET="uv-$(uname -m)-unknown-linux-gnu" && \
+    BASE_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}" && \
+    cd /tmp && \
+    curl -fsSLO "${BASE_URL}/${ASSET}.tar.gz" && \
+    curl -fsSLO "${BASE_URL}/${ASSET}.tar.gz.sha256" && \
+    sha256sum -c "${ASSET}.tar.gz.sha256" && \
+    tar -xzf "${ASSET}.tar.gz" && \
+    install -m 0755 "${ASSET}/uv" /usr/local/bin/uv && \
+    uv --version && \
+    rm -rf "${ASSET}" "${ASSET}.tar.gz" "${ASSET}.tar.gz.sha256"
 
 COPY --from=build /app/main /app/main
 

@@ -50,7 +50,7 @@ func chartPath(source string) string {
 // syncChartImages posts every image referenced by the charts as its own release
 // and records the list on the parent release. An image that fails to sync stays
 // in the list so the gap is visible.
-func syncChartImages(ctx context.Context, dbConn database.DBConnection, state *ScannerState, chartDirs []string, parentName, parentVersion, owner, repoName, gitURL, commitSHA string, isPublic bool, repoMapping model.RepoMapping) {
+func syncChartImages(ctx context.Context, dbConn database.DBConnection, state *ScannerState, chartDirs []string, parentName, parentVersion, owner, repoName, gitURL, commitSHA string, isPublic bool, repoMapping model.RepoMapping) (failures int) {
 	var deps []releaseDependency
 	seen := map[string]bool{}
 
@@ -58,6 +58,7 @@ func syncChartImages(ctx context.Context, dbConn database.DBConnection, state *S
 		images, err := runHelmTemplateImages(chartDir)
 		if err != nil {
 			log.Printf("      ⚠️  helm template failed for %s %s (%s): %v", parentName, parentVersion, filepath.Base(chartDir), err)
+			failures++
 			continue
 		}
 		if len(images) == 0 {
@@ -74,6 +75,9 @@ func syncChartImages(ctx context.Context, dbConn database.DBConnection, state *S
 
 			dep, err := postImageSBOMRelease(ctx, dbConn, state, image.Image, owner, repoName, gitURL, commitSHA, isPublic, repoMapping)
 			if err != nil {
+				if dep.Name != "" {
+					failures++
+				}
 				log.Printf("      ⚠️  failed to sync SBOM release for chart image %s (from %s %s): %v", image.Image, parentName, parentVersion, err)
 			}
 			if dep.Name == "" {
@@ -86,11 +90,13 @@ func syncChartImages(ctx context.Context, dbConn database.DBConnection, state *S
 
 	// Nothing found, possibly because rendering failed: keep any stored list.
 	if len(deps) == 0 {
-		return
+		return failures
 	}
 	if err := saveReleaseDependencies(ctx, dbConn, parentName, parentVersion, deps); err != nil {
 		log.Printf("      ⚠️  failed to save dependencies of %s %s: %v", parentName, parentVersion, err)
+		failures++
 	}
+	return failures
 }
 
 // saveReleaseDependencies replaces the dependency list of a stored release.

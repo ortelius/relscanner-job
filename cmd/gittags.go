@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/arangodb/go-driver/v2/arangodb"
 	"github.com/google/go-github/v69/github"
@@ -48,6 +49,8 @@ type forkReleaseRequest struct {
 
 // gitVersionTag is a Git tag that parsed as a software version.
 type gitVersionTag struct {
+	// CommitSHA is the commit the tag listing reported.
+	CommitSHA  string
 	TagName    string // original tag name, used for checkout
 	Version    string // normalizeComponentVersion(tag), the Ortelius release version
 	Major      int
@@ -60,7 +63,7 @@ type gitVersionTag struct {
 // build metadata, after any "v" prefix is stripped:
 //
 //	1.2.3  12.0.499  5.1.0-rc.1  2.0.0-beta.1  5.1.0.rc1 (dot-separated rc form)
-var versionTagRe = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)|\.((?:alpha|beta|rc|pre|preview)[0-9A-Za-z]*(?:[.\-][0-9A-Za-z]+)*))?(?:\+[0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)?$`)
+var versionTagRe = regexp.MustCompile(`^(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)|\.((?:alpha|beta|rc|pre|preview)[0-9A-Za-z]*(?:[.\-][0-9A-Za-z]+)*))?(?:\+[0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)?$`)
 
 var alphaDigitRe = regexp.MustCompile(`([A-Za-z])([0-9])`)
 
@@ -78,7 +81,11 @@ func parseGitVersionTag(owner, repoName, tagName string) (gitVersionTag, bool) {
 	}
 
 	// Reuse the Ortelius semver parser on a canonical M.m.p[-pre] string.
-	canonical := fmt.Sprintf("%s.%s.%s", m[1], m[2], m[3])
+	patch := m[3]
+	if patch == "" {
+		patch = "0" // two-part versions such as v6.12
+	}
+	canonical := fmt.Sprintf("%s.%s.%s", m[1], m[2], patch)
 	if pre != "" {
 		canonical += "-" + pre
 	}
@@ -184,6 +191,7 @@ func listQualifyingVersionTags(ctx context.Context, client *github.Client, owner
 		}
 		for _, t := range ghTags {
 			if tag, ok := parseGitVersionTag(owner, repoName, t.GetName()); ok {
+				tag.CommitSHA = t.GetCommit().GetSHA()
 				tags = append(tags, tag)
 			}
 		}
@@ -195,6 +203,21 @@ func listQualifyingVersionTags(ctx context.Context, client *github.Client, owner
 		}
 		opt.Page = resp.NextPage
 	}
+
+	// Where X.Y.Z tags exist, a bare X.Y is usually a moving alias for them.
+	full := map[[2]int]bool{}
+	for _, t := range tags {
+		if !isTwoPart(t.Version) {
+			full[[2]int{t.Major, t.Minor}] = true
+		}
+	}
+	kept := tags[:0]
+	for _, t := range tags {
+		if !isTwoPart(t.Version) || !full[[2]int{t.Major, t.Minor}] {
+			kept = append(kept, t)
+		}
+	}
+	tags = kept
 
 	// Descending by version precedence; ties (equivalent versions) are ordered
 	// by version string then tag name ascending, so keeping the first of each
@@ -219,6 +242,11 @@ func listQualifyingVersionTags(ctx context.Context, client *github.Client, owner
 		deduped = append(deduped, t)
 	}
 	return deduped, nil
+}
+
+func isTwoPart(version string) bool {
+	m := versionTagRe.FindStringSubmatch(version)
+	return m != nil && m[3] == ""
 }
 
 // hasGitHubReleases reports whether the repo has at least one non-draft
@@ -255,67 +283,34 @@ func hasGitHubReleases(ctx context.Context, client *github.Client, owner, repoNa
 // Forks never use workflow runs: a successful CI run on a fork is usually an
 // upstream sync, not a release.
 func processRepoReleaseDiscovery(ctx context.Context, dbConn database.DBConnection, client *github.Client, token, owner, repoName string, repo *github.Repository, isPublic bool, state *ScannerState, repoMapping model.RepoMapping) error {
+	if repoSkipped(owner, repoName) {
+		return nil
+	}
+	flow := &tagFlow{
+		db: dbConn, client: client, token: token, owner: owner, repo: repoName,
+		fork: repo.GetFork(), public: isPublic, state: state, mapping: repoMapping,
+		settle: durationFromEnv("RELSCANNER_TAG_SETTLE", time.Hour), maxAttempts: maxTagAttempts(),
+	}
+	if flow.fork {
+		// Apps.ListRepos results omit parent metadata; load the full repo.
+		if repo.GetParent() == nil {
+			if full, _, err := client.Repositories.Get(ctx, owner, repoName); err == nil {
+				repo = full
+			}
+		}
+		flow.upstream = repo.GetParent().GetFullName()
+	}
+	if handled, err := processByTags(ctx, flow); handled || err != nil {
+		return err
+	}
+
+	// No version tags and no releases: workflow runs are all there is.
 	if !repo.GetFork() {
 		if err := processSingleRepo(ctx, dbConn, client, token, owner, repoName, isPublic, state.ProcessedRepos, state.TouchedRepos, repoMapping); err != nil {
 			log.Printf("      ⚠️  workflow scan skipped for %s/%s: %v", owner, repoName, err)
 		}
-		if err := processGitHubSourceReleases(ctx, dbConn, client, token, owner, repoName, isPublic, state, repoMapping); err != nil {
-			return err
-		}
-		if repoSkipped(owner, repoName) {
-			return nil
-		}
-
-		// Tags are the fallback for repositories that publish nothing else.
-		// Skipping those with releases from another source avoids listing the
-		// same software twice under different version names.
-		hasReleases, err := hasGitHubReleases(ctx, client, owner, repoName)
-		if err != nil || hasReleases {
-			return err
-		}
-		other, err := hasNonTagReleases(ctx, dbConn, fmt.Sprintf("%s/%s", owner, repoName))
-		if err != nil || other {
-			return err
-		}
-		log.Printf("      No releases for %s/%s; using Git tag-based release discovery", owner, repoName)
-		return processGitTagReleases(ctx, dbConn, client, token, owner, repoName, "", isPublic, state, repoMapping)
 	}
-
-	if repoSkipped(owner, repoName) {
-		return nil
-	}
-
-	// Apps.ListRepos results omit parent metadata; load the full repo.
-	if repo.GetParent() == nil && repo.GetSource() == nil {
-		if full, _, err := client.Repositories.Get(ctx, owner, repoName); err != nil {
-			log.Printf("      ⚠️  could not load fork metadata for %s/%s: %v", owner, repoName, err)
-		} else {
-			repo = full
-		}
-	}
-	upstream := repo.GetParent().GetFullName()
-	if upstream == "" {
-		upstream = repo.GetSource().GetFullName()
-	}
-
-	log.Printf("      Processing repository %s/%s", owner, repoName)
-	log.Printf("      Repository is a fork of %s", upstream)
-
-	hasReleases, err := hasGitHubReleases(ctx, client, owner, repoName)
-	if err != nil {
-		// A failed lookup says nothing about whether releases exist, so do
-		// not fall through to tag discovery.
-		return err
-	}
-	if hasReleases {
-		log.Printf("      GitHub Releases found for %s/%s; skipping workflow-based release discovery for fork", owner, repoName)
-		return processGitHubSourceReleases(ctx, dbConn, client, token, owner, repoName, isPublic, state, repoMapping)
-	}
-
-	log.Printf("      No GitHub Releases found")
-	log.Printf("      Using Git tag-based release discovery")
-	log.Printf("      Skipping workflow-based release discovery for fork")
-	return processGitTagReleases(ctx, dbConn, client, token, owner, repoName, upstream, isPublic, state, repoMapping)
+	return nil
 }
 
 // hasNonTagReleases reports whether a release with this name was stored from
@@ -354,6 +349,7 @@ func processGitTagReleases(ctx context.Context, dbConn database.DBConnection, cl
 	for _, tag := range tags {
 		if err := processGitTagRelease(ctx, dbConn, client, token, owner, repoName, upstream, tag, isPublic, state, repoMapping); err != nil {
 			log.Printf("      ⚠️  tag release %s/%s %s failed: %v", owner, repoName, tag.TagName, err)
+			scanIncomplete = true
 		}
 	}
 	return nil
@@ -370,9 +366,12 @@ func processGitTagRelease(ctx context.Context, dbConn database.DBConnection, cli
 
 	log.Printf("      Processing tag %s", tagName)
 
-	commitSHA, err := resolveGitHubReleaseCommit(ctx, client, owner, repoName, tagName)
-	if err != nil {
-		return fmt.Errorf("failed to resolve tag %s to a commit: %w", tagName, err)
+	commitSHA := tag.CommitSHA
+	if commitSHA == "" {
+		var err error
+		if commitSHA, err = resolveGitHubReleaseCommit(ctx, client, owner, repoName, tagName); err != nil {
+			return fmt.Errorf("failed to resolve tag %s to a commit: %w", tagName, err)
+		}
 	}
 	log.Printf("      Resolved tag %s to commit %s", tagName, commitSHA)
 

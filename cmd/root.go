@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -54,7 +55,6 @@ import (
 	// Import shared packages from the backend
 	"github.com/ortelius/ortelius/v12/database"
 	"github.com/ortelius/ortelius/v12/model"
-	"github.com/ortelius/ortelius/v12/restapi/modules/lifecycle"
 	"github.com/ortelius/ortelius/v12/util"
 
 	"github.com/spf13/cobra"
@@ -146,6 +146,7 @@ type ReleaseScanState struct {
 	LastTag         string `json:"last_tag,omitempty"`
 	LastVersion     string `json:"last_version,omitempty"`
 	LastScannedAt   string `json:"last_scanned_at,omitempty"`
+	LastGapCheck    string `json:"last_gap_check,omitempty"`
 }
 
 type ScannerState struct {
@@ -458,25 +459,10 @@ func runScanner(_ *cobra.Command, _ []string) error {
 	// retained window.
 	//
 	// Must run AFTER the release scan passes so release2cve edges are fully
-	// populated. Safe to run every relscanner cycle.
+	// populated. It rebuilds every release, so it runs only when releases or
+	// their CVEs have changed, and once a day regardless.
 	// ----------------------------------------------------------------
-	log.Printf(
-		"🔍 [Pass 4] Maintaining release lifecycle history for latest %d versions...",
-		lifecycle.DefaultSentinelHistoryVersions,
-	)
-	if err := lifecycle.MaintainRecentSentinelHistory(
-		ctx,
-		dbConn,
-		"",
-		lifecycle.DefaultSentinelHistoryVersions,
-	); err != nil {
-		log.Printf("⚠️  release lifecycle maintenance failed: %v", err)
-	} else {
-		log.Printf(
-			"✅ [Pass 4] Release lifecycle maintenance complete; retained latest %d versions",
-			lifecycle.DefaultSentinelHistoryVersions,
-		)
-	}
+	runLifecycleIfNeeded(ctx, dbConn)
 
 	// ----------------------------------------------------------------
 	// Pass 5: Re-fetch the OpenSSF Scorecard for the latest release of every
@@ -487,8 +473,7 @@ func runScanner(_ *cobra.Command, _ []string) error {
 	// scan passes so chart-image releases have already had their git repo
 	// corrected from the image labels.
 	// ----------------------------------------------------------------
-	log.Printf("🔍 [Pass 5] Refreshing OpenSSF scorecards for latest releases...")
-	refreshLatestReleaseScorecards(ctx, dbConn)
+	runScorecardRefreshIfDue(ctx, dbConn)
 
 	return nil
 }
@@ -700,6 +685,7 @@ func processSingleRepo(ctx context.Context, dbConn database.DBConnection, client
 
 		if err := processWorkflowScanTarget(ctx, dbConn, client, token, owner, repoName, isPublic, processedRepos, touchedRepos, target, repoMapping); err != nil {
 			lastErr = err
+			scanIncomplete = true
 			log.Printf("      ⚠️  workflow run %s/%s %d failed: %v", owner, repoName, target.RunID, err)
 			continue
 		}
@@ -1155,8 +1141,17 @@ func processGitHubSourceReleases(ctx context.Context, dbConn database.DBConnecti
 	repoKey := fmt.Sprintf("github/%s/%s", owner, repoName)
 	lastState := state.ProcessedReleases[repoKey]
 
-	if err := resetWatermarkOnGap(ctx, dbConn, client, owner, repoName, &lastState, backfillMaxReleases); err != nil {
-		log.Printf("      ⚠️  watermark gap check failed for %s/%s: %v", owner, repoName, err)
+	// The gap check reads releases and the database, so it runs once a day, or
+	// on the next scan after a release failed.
+	if due(lastState.LastGapCheck, time.Now(), fullScanEvery) {
+		if err := resetWatermarkOnGap(ctx, dbConn, client, owner, repoName, &lastState, backfillMaxReleases); err != nil {
+			log.Printf("      ⚠️  watermark gap check failed for %s/%s: %v", owner, repoName, err)
+			scanIncomplete = true
+		} else if lastState.LastReleaseID != 0 {
+			lastState.LastGapCheck = time.Now().UTC().Format(time.RFC3339)
+			state.ProcessedReleases[repoKey] = lastState
+			state.TouchedReleases[repoKey] = true
+		}
 	}
 
 	maxSourceReleases := newRepoMaxReleases
@@ -1178,9 +1173,13 @@ func processGitHubSourceReleases(ctx context.Context, dbConn database.DBConnecti
 			return fmt.Errorf("failed to list releases for %s/%s: %w", owner, repoName, err)
 		}
 
+		newOnPage := false
 		for _, ghRelease := range releases {
 			if ghRelease.GetDraft() {
 				continue
+			}
+			if ghRelease.GetID() > lastState.LastReleaseID {
+				newOnPage = true
 			}
 			if ghRelease.GetID() <= lastState.LastReleaseID && !backfill {
 				continue
@@ -1206,7 +1205,9 @@ func processGitHubSourceReleases(ctx context.Context, dbConn database.DBConnecti
 			}
 		}
 
-		if resp == nil || resp.NextPage == 0 {
+		// Releases are listed newest first, so a page with nothing new ends it.
+		// Without this a repository with no new release is read to its end.
+		if resp == nil || resp.NextPage == 0 || (!newOnPage && !backfill) {
 			break
 		}
 		opt.Page = resp.NextPage
@@ -1222,9 +1223,11 @@ func processGitHubSourceReleases(ctx context.Context, dbConn database.DBConnecti
 	// just over however many runs it takes.
 	sort.Slice(pending, func(i, j int) bool { return pending[i].GetID() > pending[j].GetID() })
 
+	failed := false
 	for _, ghRelease := range pending {
 		if err := processGitHubSourceRelease(ctx, dbConn, client, token, owner, repoName, ghRelease, isPublic, state, repoMapping); err != nil {
 			log.Printf("      ⚠️  source release %s/%s %s failed: %v", owner, repoName, ghRelease.GetTagName(), err)
+			failed, scanIncomplete = true, true
 			continue
 		}
 
@@ -1242,7 +1245,15 @@ func processGitHubSourceReleases(ctx context.Context, dbConn database.DBConnecti
 			LastTag:         ghRelease.GetTagName(),
 			LastVersion:     version,
 			LastScannedAt:   time.Now().UTC().Format(time.RFC3339),
+			LastGapCheck:    lastState.LastGapCheck,
 		}
+		state.ProcessedReleases[repoKey] = lastState
+		state.TouchedReleases[repoKey] = true
+	}
+
+	// A newer release may have moved the watermark past one that failed.
+	if failed && lastState.LastReleaseID != 0 {
+		lastState.LastGapCheck = ""
 		state.ProcessedReleases[repoKey] = lastState
 		state.TouchedReleases[repoKey] = true
 	}
@@ -1435,7 +1446,11 @@ func processGitHubSourceRelease(ctx context.Context, dbConn database.DBConnectio
 		log.Printf("      🚀 Source release %s/%s %s synced (SHA: %s)", owner, repoName, version, release.ContentSha)
 	}
 
-	chartDirs, chartErr := downloadGitHubReleaseHelmChartAssets(ctx, client, owner, repoName, ghRelease.GetID(), ensureTempDir)
+	chartRef := commitSHA
+	if chartRef == "" {
+		chartRef = tagName
+	}
+	chartDirs, chartErr := downloadGitHubReleaseHelmChartAssets(ctx, client, owner, repoName, ghRelease.GetID(), chartRef, ensureTempDir)
 	if chartErr != nil {
 		log.Printf("      ℹ️  No Helm chart release asset for %s/%s %s: %v", owner, repoName, tagName, chartErr)
 		return nil
@@ -1463,6 +1478,18 @@ func generateSourceCheckoutSBOM(ctx context.Context, tempDir, owner, repoName, t
 		return nil, true
 	}
 
+	if pythonProject(tempDir) {
+		generated, err := generatePythonSBOM(ctx, tempDir, owner, repoName, version)
+		if errors.Is(err, errNotOnPyPI) {
+			pypiIsPending = true
+			return nil, false
+		}
+		if err == nil {
+			return generated, false
+		}
+		log.Printf("      ⚠️  Python resolution failed for %s/%s %s, scanning the source instead: %v", owner, repoName, tagName, err)
+	}
+
 	if isCCppRepo(tempDir) {
 		generated, err := generateCdxgenSBOM(tempDir)
 		if err != nil {
@@ -1488,6 +1515,26 @@ func generateSourceCheckoutSBOM(ctx context.Context, tempDir, owner, repoName, t
 	}
 
 	return sbomBytes, false
+}
+
+// generatePythonSBOM scans the resolved requirements of a Python project.
+func generatePythonSBOM(ctx context.Context, srcDir, owner, repoName, version string) ([]byte, error) {
+	workDir, err := os.MkdirTemp("", "relscanner-py-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(workDir)
+
+	commitTime := gitOutput(srcDir, "log", "-1", "--format=%cI")
+	requirements, err := resolvePython(ctx, srcDir, workDir, owner, repoName, version, commitTime, waitForPyPI)
+	if err != nil {
+		return nil, err
+	}
+	generated, _, err := generateSBOMFromInput(ctx, requirements)
+	if err != nil {
+		return nil, err
+	}
+	return cleanupCycloneDXMainComponent(generated, owner, repoName, version)
 }
 
 func isSBOMReleaseAsset(name string) bool {
@@ -1652,11 +1699,15 @@ func isHelmChartArchiveAsset(assetName string) bool {
 // contains a Chart.yaml). Archives that aren't Helm charts (e.g. a generic
 // build tarball) are extracted then simply skipped -- cheap to check via
 // Chart.yaml, no point guessing from the filename alone.
+//
+// Nothing is downloaded, and no error returned, when the repository has no
+// Chart.yaml at ref (the release's commit or tag).
 func downloadGitHubReleaseHelmChartAssets(
 	ctx context.Context,
 	client *github.Client,
 	owner, repoName string,
 	releaseID int64,
+	ref string,
 	ensureTempDir func(prefix string) (string, error),
 ) ([]string, error) {
 	assets, _, err := client.Repositories.ListReleaseAssets(ctx, owner, repoName, releaseID, &github.ListOptions{PerPage: 100})
@@ -1674,13 +1725,24 @@ func downloadGitHubReleaseHelmChartAssets(
 		return nil, fmt.Errorf("no .tgz/.tar.gz release asset found")
 	}
 
+	inRepo, err := repoMayHaveHelmChart(ctx, client, owner, repoName, ref)
+	if err != nil {
+		return nil, err
+	}
+	if !inRepo {
+		log.Printf("      ⏭️  no Chart.yaml in %s/%s, skipping %d release archive(s)", owner, repoName, len(archiveAssets))
+		return nil, nil
+	}
+
 	var chartDirs []string
+	failed := 0 // archives that could not be checked for a chart
 	for _, asset := range archiveAssets {
 		assetName := asset.GetName()
 
 		rc, _, err := client.Repositories.DownloadReleaseAsset(ctx, owner, repoName, asset.GetID(), http.DefaultClient)
 		if err != nil {
 			log.Printf("      ⚠️  failed to download release asset %s: %v", assetName, err)
+			failed++
 			continue
 		}
 
@@ -1697,6 +1759,7 @@ func downloadGitHubReleaseHelmChartAssets(
 		rc.Close()
 		if extractErr != nil {
 			log.Printf("      ⚠️  failed to extract release asset %s: %v", assetName, extractErr)
+			failed++
 			continue
 		}
 
@@ -1705,10 +1768,28 @@ func downloadGitHubReleaseHelmChartAssets(
 		}
 	}
 
-	if len(chartDirs) == 0 {
-		return nil, fmt.Errorf("no Helm chart (Chart.yaml) found in %d .tgz/.tar.gz release asset(s)", len(archiveAssets))
+	// Archives that are not charts are normal. Only report an error, so the
+	// release is retried, when one could not be checked.
+	if len(chartDirs) == 0 && failed > 0 {
+		return nil, fmt.Errorf("no Helm chart found, and %d of %d release archive(s) could not be checked", failed, len(archiveAssets))
 	}
 	return chartDirs, nil
+}
+
+// repoMayHaveHelmChart looks for a Chart.yaml in the repository's file list at
+// ref. GitHub truncates the list of very large repositories, in which case a
+// chart cannot be ruled out.
+func repoMayHaveHelmChart(ctx context.Context, client *github.Client, owner, repoName, ref string) (bool, error) {
+	tree, _, err := client.Git.GetTree(ctx, owner, repoName, neturl.PathEscape(ref), true)
+	if err != nil {
+		return false, fmt.Errorf("failed to list files of %s/%s at %s: %w", owner, repoName, ref, err)
+	}
+	for _, entry := range tree.Entries {
+		if entry.GetType() == "blob" && strings.EqualFold(path.Base(entry.GetPath()), "Chart.yaml") {
+			return true, nil
+		}
+	}
+	return tree.GetTruncated(), nil
 }
 
 // extractTarGz extracts a gzip-compressed tar stream to dest, guarding
@@ -2194,6 +2275,9 @@ func postImageSBOMRelease(ctx context.Context, dbConn database.DBConnection, sta
 		}
 	}
 	if len(sbomBytes) == 0 {
+		if holdUnscannedImages {
+			return dep, fmt.Errorf("could not scan %s", imageRef)
+		}
 		sbomBytes = minimalImageSBOM(imageRef)
 	}
 	if dockerSHA == "" {
@@ -2921,6 +3005,7 @@ func findLatestRelevantRuns(ctx context.Context, client *github.Client, owner, r
 		},
 	})
 	if err != nil {
+		scanIncomplete = true
 		return nil, 0, fmt.Errorf("failed to list workflow runs for %s/%s: %w", owner, repoName, err)
 	}
 
@@ -2956,6 +3041,7 @@ func findLatestRelevantRuns(ctx context.Context, client *github.Client, owner, r
 				// the watermark from advancing past this run so it gets
 				// retried next scan cycle.
 				log.Printf("      ⚠️  failed to analyze workflow run %d for %s/%s: %v (will retry next cycle)", run.GetID(), owner, repoName, err)
+				scanIncomplete = true
 				if lowestUnresolvedID == 0 || run.GetID() < lowestUnresolvedID {
 					lowestUnresolvedID = run.GetID()
 				}
