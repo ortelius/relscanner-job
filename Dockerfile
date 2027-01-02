@@ -1,5 +1,5 @@
 # ---------- Build stage ----------
-FROM public.ecr.aws/amazonlinux/amazonlinux:2027.0.20261026.1-minimal AS build
+FROM public.ecr.aws/amazonlinux/amazonlinux:2027.0.20261218.3-minimal@sha256:21c2cc24ccb6ffc74bf134bf53db08b23f16c38bc8d95b070e47e94a666b06cd AS build
 
 ENV GO_VERSION=1.27.3
 ENV PATH=/usr/local/go/bin:$PATH
@@ -23,7 +23,7 @@ RUN go mod tidy && \
     go build -o main . 
 
 # ---------- Runtime stage ----------
-FROM public.ecr.aws/amazonlinux/amazonlinux:2027.0.20261026.1-minimal
+FROM public.ecr.aws/amazonlinux/amazonlinux:2027.0.20261218.3-minimal@sha256:21c2cc24ccb6ffc74bf134bf53db08b23f16c38bc8d95b070e47e94a666b06cd
 
 WORKDIR /app
 
